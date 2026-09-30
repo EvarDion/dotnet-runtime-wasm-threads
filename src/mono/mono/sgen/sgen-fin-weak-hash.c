@@ -317,11 +317,133 @@ register_for_finalization (GCObject *obj, void *user_data, int generation)
 #define STAGE_ENTRY_USED	2
 #define STAGE_ENTRY_INVALID	3
 
+/*
+ * Why every staged entry carries an anchor.
+ *
+ * The staging queue publishes a raw nursery ADDRESS, and consumes it with nothing but
+ * `ptr_in_nursery ()` - a range test. Between publication and consumption the object can die
+ * and its nursery slot be reused, and the consumer cannot tell that apart from an intact
+ * object: both are "an address inside the nursery". The entry then reaches
+ * `sgen_finalize_in_range ()`, whose entire job is to process entries that are NOT live, and
+ * from there `copy_object_no_checks ()` derives an object size out of whatever the recycled
+ * header says and memcpy's it - a wild read, and on 32-bit wasm a
+ * `RuntimeError: memory access out of bounds` that kills the worker.
+ *
+ * Note what address validation cannot do here. The finalizable hash exists precisely to hold
+ * DEAD objects, so that an unreachable-but-finalizable object still gets finalized. A staged
+ * address for "died, awaiting finalization" is therefore indistinguishable, by address alone,
+ * from "slot recycled". Rejecting the entry loses a real finalizer; keeping it risks the wild
+ * read. The payload has to be a REFERENCE, so the address cannot go stale in the first place.
+ *
+ * WHY A PINNED GC HANDLE. `sgen_gc_invoke_finalizers ()` already pins the object it is about to
+ * finalize, for exactly this platform's reason - see the comment at sgen-gc.c:2861-2862:
+ *
+ *   "We explicitly pin the object via a gchandle so we don't rely on the ref being present on
+ *    stack/regs which is not scannable on WASM."
+ *
+ * A handle is a real GC root: pinned buckets are registered as ROOT_TYPE_PINNED
+ * (sgen-gchandles.c:108) and `pin_from_roots ()` conservatively pins that root set
+ * (sgen-gc.c:894-897). Three properties of that choice are load-bearing, and each is a
+ * consequence of the source rather than a preference:
+ *
+ *   - It is placed correctly BY CONSTRUCTION. The anchor is scanned at `pin_from_roots ()`
+ *     itself, which is the one point the invariant needs. There is no collection phase to
+ *     choose and therefore no ordering to get wrong - and for the same reason it is equally
+ *     valid at the non-STW drains, which have no collection section to pin against at all
+ *     (`sgen_finalize_all ()`, called from `mono_gc_finalize_domain ()`).
+ *
+ *   - It is BOUNDED. `NUM_FIN_STAGE_ENTRIES` is 1024 and the ring is drained when full, so at
+ *     most 1024 finalizable objects are ever in flight. The anchor count is bounded by the
+ *     queue, not by allocation rate. Steady-state handle allocation is a lock-free CAS
+ *     (sgen-gchandles.c, `alloc_handle`/`try_occupy_slot`); only bucket growth reaches LOCK_GC,
+ *     via `sgen_register_root ()`.
+ *
+ *   - It is PINNED, so the object cannot move, and the staged address stays valid for the
+ *     entry's lifetime. Forwarding never has to be resolved by hand. And because a pinned
+ *     object reports SGEN_OBJECT_IS_PINNED, `sgen_is_object_alive ()` is TRUE for it
+ *     (sgen-gc.h:1021, :586-590), so `is_fin_ready == !is_object_alive` is FALSE and the walk
+ *     takes the re-registration arm at :207-228. That is what rules out the premature
+ *     finalization that sank the direct-registration fix: the object is provably ALIVE across
+ *     exactly the window in which that fix let it look dead.
+ *
+ * LOCKING: `sgen_gchandle_new ()` may take LOCK_GC on bucket growth, so this file's producer
+ * must not already hold it - which is the same precondition the direct-registration fix had to
+ * establish, and it holds: the only caller of `sgen_object_register_for_finalization ()` is
+ * `mono_gc_register_for_finalization ()` (metadata/sgen-mono.c:507), reached from allocation
+ * and from icalls, none of which hold LOCK_GC.
+ */
 typedef struct {
 	volatile gint32 state;
 	GCObject *obj;
 	void *user_data;
+	/* The anchor. 0 means "none", and is only ever published when anchoring is off
+	 * (--gc-params=do-not-finalize), because an unanchored publication is the defect this
+	 * whole mechanism exists to prevent. Typed gint32 rather than guint32 so it goes through
+	 * the same `UnlockedWrite` discipline as `state`; the handle value is bit-preserved and
+	 * is cast back at the one call site that needs it. */
+	gint32 gchandle;
 } StageEntry;
+
+/*
+ * The gate, and it is deliberately not a diagnostic. See sgen-finalization-race-remediation.md
+ * section 2B.5: the mechanism this replaced (the nursery pin queue in sgen-pinning.c) is dead
+ * code in this build, and it failed in the worst possible way - it would have looked installed
+ * while anchoring nothing at all. So the counters have to be able to say so out loud.
+ *
+ * `anchored` and `published` are both bumped by the producer at the same instant, when the
+ * entry goes BUSY -> USED with the handle already written into the slot, so `anchored ==
+ * published` is exact and race-free. `released` is bumped by the drainer. A producer that has
+ * taken a handle but not yet published leaves the drain's view untouched, which is why the
+ * leak check is a reported balance rather than an in-drain equality.
+ *
+ * `unanchored` counts publications that carried no handle while anchoring was ENABLED, which
+ * can only mean `sgen_gchandle_new ()` failed. It is tracked separately from the
+ * `do-not-finalize` case, because with finalization switched off every publication is
+ * legitimately unanchored - and a gate that fires on every success is the S-029 shape, worse
+ * than no gate, because people learn to ignore it. The first version of this compared
+ * `anchored` against `published` unconditionally and would have printed GATE-FAILED on every
+ * drain of a `--gc-params=do-not-finalize` run, which is a correct-looking line saying nothing
+ * true.
+ */
+static gint64 stat_fin_stage_published = 0;
+static gint64 stat_fin_stage_anchored = 0;
+static gint64 stat_fin_stage_released = 0;
+static gint64 stat_fin_stage_unanchored = 0;
+static volatile gint32 stat_fin_stage_announced = 0;
+
+static void
+fin_stage_report_counters (const char *reason)
+{
+	mono_gc_printf (sgen_gc_debug_file,
+		"FINSTAGE %s published=%" G_GINT64_FORMAT " anchored=%" G_GINT64_FORMAT
+		" released=%" G_GINT64_FORMAT " unanchored=%" G_GINT64_FORMAT
+		" outstanding=%" G_GINT64_FORMAT "\n",
+		reason,
+		(gint64) mono_atomic_load_i64 (&stat_fin_stage_published),
+		(gint64) mono_atomic_load_i64 (&stat_fin_stage_anchored),
+		(gint64) mono_atomic_load_i64 (&stat_fin_stage_released),
+		(gint64) mono_atomic_load_i64 (&stat_fin_stage_unanchored),
+		(gint64) (mono_atomic_load_i64 (&stat_fin_stage_anchored) - mono_atomic_load_i64 (&stat_fin_stage_released)));
+}
+
+/* Reports the totals once per run, and immediately whenever the gate is violated. A guard that
+ * cannot fail, or one that fires on every success, is the S-024/S-029 shape and is worse than
+ * no guard - so the success case is announced exactly once, the failure case is never
+ * rate-limited, and a run with finalization deliberately disabled is named as such rather than
+ * being reported as a failure. */
+static void
+fin_stage_check_gate (void)
+{
+	gint64 unanchored = mono_atomic_load_i64 (&stat_fin_stage_unanchored);
+
+	if (unanchored != 0) {
+		fin_stage_report_counters ("GATE-FAILED");
+		return;
+	}
+
+	if (!mono_atomic_cas_i32 (&stat_fin_stage_announced, 1, 0))
+		fin_stage_report_counters (no_finalize ? "anchoring-disabled" : "installed");
+}
 
 #define NUM_FIN_STAGE_ENTRIES	1024
 
@@ -428,7 +550,7 @@ static gint64 stat_entry_invalidated = 0;
 #endif
 
 static int
-add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entries, GCObject *obj, SGenFinalizationProc user_data)
+add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entries, GCObject *obj, void *user_data, gint32 anchor)
 {
 	gint32 index, new_next_entry, old_next_entry;
 	gint32 previous_state;
@@ -506,6 +628,10 @@ add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entri
 
 	UnlockedWritePointer ((volatile gpointer*)&entries [index].obj, obj);
 	UnlockedWritePointer (&entries [index].user_data, (gpointer)user_data);
+	/* The anchor is written before the state flips to USED, so it is visible to the drainer
+	 * by the same token that publishes the entry. A drainer that never sees it cannot have
+	 * seen the entry either. */
+	UnlockedWrite (&entries [index].gchandle, anchor);
 
 	mono_memory_write_barrier ();
 
@@ -520,6 +646,17 @@ add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entri
 	previous_state = mono_atomic_cas_i32 (&entries [index].state, STAGE_ENTRY_USED, STAGE_ENTRY_BUSY);
 	if (previous_state == STAGE_ENTRY_BUSY) {
 		SGEN_ASSERT (0, new_next_entry >= index || new_next_entry < 0, "Invalid next entry index - as long as we're busy, other thread can only increment or invalidate it");
+		/* The entry is published, so the accounting is exact from here: the anchor was
+		 * taken by the caller and is carried by the slot. Both counters move together,
+		 * which is what makes `anchored == published` a race-free gate. */
+		mono_atomic_inc_i64 (&stat_fin_stage_published);
+		if (anchor)
+			mono_atomic_inc_i64 (&stat_fin_stage_anchored);
+		else if (!no_finalize)
+			/* The only way to get here with anchoring enabled is a failed
+			 * `sgen_gchandle_new ()`, and that is a real failure: the entry is about to be
+			 * published with a raw address and nothing holding it. */
+			mono_atomic_inc_i64 (&stat_fin_stage_unanchored);
 		HEAVY_STAT (UnlockedIncrement64 (&stat_success));
 		return index;
 	}
@@ -527,12 +664,15 @@ add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entri
 	SGEN_ASSERT (0, previous_state == STAGE_ENTRY_INVALID, "Invalid state transition - other thread can only make busy state invalid");
 	UnlockedWritePointer ((volatile gpointer*)&entries [index].obj, NULL);
 	UnlockedWritePointer (&entries [index].user_data, NULL);
+	UnlockedWrite (&entries [index].gchandle, 0);
 	mono_memory_write_barrier ();
 	/* INVALID -> FREE */
 	UnlockedWrite (&entries [index].state, STAGE_ENTRY_FREE);
 
 	HEAVY_STAT (UnlockedIncrement64 (&stat_entry_invalidated));
 
+	/* The entry was never published, so `anchor` is still owned by the caller's loop and
+	 * will be published on the next attempt. Nothing leaks here. */
 	goto retry;
 }
 
@@ -540,10 +680,32 @@ add_stage_entry (int num_entries, volatile gint32 *next_entry, StageEntry *entri
 static MONO_PERMIT (need (sgen_gc_locked)) void
 process_fin_stage_entry (GCObject *obj, void *user_data, int index)
 {
+	guint32 anchor = (guint32) fin_stage_entries [index].gchandle;
+
 	if (ptr_in_nursery (obj))
 		register_for_finalization (obj, user_data, GENERATION_NURSERY);
 	else
 		register_for_finalization (obj, user_data, GENERATION_OLD);
+
+	/*
+	 * Release the anchor, now that the entry's lifetime is over.
+	 *
+	 * This is safe, and the ordering is the whole argument: `register_for_finalization ()`
+	 * has just put the object in the finalizable hash, which is the collector's own
+	 * "unreachable but still finalizable" table and which `sgen_finalize_in_range ()`
+	 * re-roots on the next collection. Protection therefore transfers from our anchor to
+	 * that hash atomically, under LOCK_GC, with no window in which the object is neither.
+	 * We hold LOCK_GC, so no collection can interleave between the two statements.
+	 *
+	 * This is the single choke point all four drains share - the two collection drains
+	 * (sgen-gc.c:1851, :2084), the overflow drain, and the domain-unload drain
+	 * (sgen_finalize_all ()) - so covering it covers every path.
+	 */
+	if (anchor) {
+		sgen_gchandle_free (anchor);
+		fin_stage_entries [index].gchandle = 0;
+		mono_atomic_inc_i64 (&stat_fin_stage_released);
+	}
 }
 
 /* LOCKING: requires that the GC lock is held */
@@ -552,12 +714,41 @@ sgen_process_fin_stage_entries (void)
 {
 	lock_stage_for_processing (&next_fin_stage_entry);
 	process_stage_entries (NUM_FIN_STAGE_ENTRIES, &next_fin_stage_entry, fin_stage_entries, process_fin_stage_entry);
+	/* Announced once per run, and immediately on any violation. Not an equality check on
+	 * `published == released`: a producer can be holding an unpublished anchor while this
+	 * drain runs, so that comparison would report a leak that is not one. `released` is
+	 * reported instead, and a shortfall against `anchored` is a real leak. */
+	fin_stage_check_gate ();
+}
+
+/*
+ * Take the anchor for an object about to be staged. Returns 0 when anchoring is off, which is
+ * only ever the `--gc-params=do-not-finalize` diagnostic: with finalization disabled the object
+ * is never registered, so there is nothing for a stale address to be mistaken for.
+ */
+static guint32
+fin_stage_take_anchor (GCObject *obj)
+{
+	if (no_finalize)
+		return 0;
+
+	/* Pinned, not normal: pinning is what makes the staged address stable, and it is also
+	 * what makes `sgen_is_object_alive ()` report the object as alive - see the comment on
+	 * StageEntry. The failure case needs no counter here: an entry published with a 0 anchor
+	 * while anchoring is enabled is counted at the publication site, which is the only place
+	 * that knows whether it was deliberate. */
+	return sgen_gchandle_new (obj, TRUE);
 }
 
 void
 sgen_object_register_for_finalization (GCObject *obj, SGenFinalizationProc user_data)
 {
-	while (add_stage_entry (NUM_FIN_STAGE_ENTRIES, &next_fin_stage_entry, fin_stage_entries, obj, user_data) == -1) {
+	/* Taken BEFORE the address is published, and held until the entry is consumed. That
+	 * ordering is the invariant: there must never be a moment at which a drainer can see
+	 * this address while the object behind it is unprotected. */
+	guint32 anchor = fin_stage_take_anchor (obj);
+
+	while (add_stage_entry (NUM_FIN_STAGE_ENTRIES, &next_fin_stage_entry, fin_stage_entries, obj, user_data, (gint32) anchor) == -1) {
 		if (try_lock_stage_for_processing (NUM_FIN_STAGE_ENTRIES, &next_fin_stage_entry)) {
 			LOCK_GC;
 			process_stage_entries (NUM_FIN_STAGE_ENTRIES, &next_fin_stage_entry, fin_stage_entries, process_fin_stage_entry);
