@@ -376,11 +376,15 @@ typedef struct {
 	volatile gint32 state;
 	GCObject *obj;
 	void *user_data;
-	/* The anchor. 0 means "none", and is only ever published when anchoring is off
-	 * (--gc-params=do-not-finalize), because an unanchored publication is the defect this
-	 * whole mechanism exists to prevent. Typed gint32 rather than guint32 so it goes through
-	 * the same `UnlockedWrite` discipline as `state`; the handle value is bit-preserved and
-	 * is cast back at the one call site that needs it. */
+	/* The anchor. 0 means "none", and it is reached in exactly two cases, both accounted for
+	 * where they are decided: `--gc-params=do-not-finalize`, where finalization is off and
+	 * nothing is registered, so there is no stale address for an anchor to prevent; and a
+	 * `sgen_gchandle_new ()` that returned 0, which is a real failure and is counted in
+	 * `stat_fin_stage_unanchored` at the publication site below. An unanchored publication with
+	 * anchoring ENABLED is the defect this whole mechanism exists to prevent, so it is gated on
+	 * rather than merely counted. Typed gint32 rather than guint32 so it goes through the same
+	 * `UnlockedWrite` discipline as `state`; the handle value is bit-preserved and is cast back at
+	 * the one call site that needs it. */
 	gint32 gchandle;
 } StageEntry;
 
@@ -722,9 +726,14 @@ sgen_process_fin_stage_entries (void)
 }
 
 /*
- * Take the anchor for an object about to be staged. Returns 0 when anchoring is off, which is
- * only ever the `--gc-params=do-not-finalize` diagnostic: with finalization disabled the object
- * is never registered, so there is nothing for a stale address to be mistaken for.
+ * Take the anchor for an object about to be staged.
+ *
+ * Returns 0 when anchoring is switched off, which is the `--gc-params=do-not-finalize`
+ * diagnostic: with finalization disabled the object is never registered, so there is no staged
+ * address for an anchor to keep valid. It can also return 0 if `sgen_gchandle_new ()` itself
+ * fails, which is NOT the same thing and is caught by `stat_fin_stage_unanchored` at the
+ * publication site - the one place that can tell the two apart, because it is the only place
+ * that knows whether anchoring was enabled.
  */
 static guint32
 fin_stage_take_anchor (GCObject *obj)
